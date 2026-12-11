@@ -1,0 +1,14 @@
+{
+  "name": "adhvan-tripcraft-ai",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "packageManager": "pnpm@10.18.1",
+  "pnpm": {
+    "overrides": {
+      "webpack": "^5.112.2"
+    }
+  }
+}
