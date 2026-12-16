@@ -26,6 +26,8 @@ import { UpdateAgentStatusDto } from './dto/update-agent-status.dto';
 import { ResetAgentPasswordDto } from './dto/reset-agent-password.dto';
 
 import { UpdateMyProfileDto } from './dto/update-my-profile.dto';
+import { RequestEmailVerificationDto } from './dto/request-email-verification.dto';
+import { VerifyEmailOtpDto } from './dto/verify-email-otp.dto';
 
 @Controller('api/users')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -138,5 +140,28 @@ export class UsersController {
     @Body() updateMyProfileDto: UpdateMyProfileDto,
   ) {
     return this.usersService.updateMyProfile(user.id, updateMyProfileDto);
+  }
+
+  // Request email verification OTP
+  @Post('me/email-verification/request')
+  @UseGuards(CsrfGuard)
+  async requestEmailVerification(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() requestEmailVerificationDto: RequestEmailVerificationDto,
+  ) {
+    return this.usersService.requestEmailVerification(
+      user.id,
+      requestEmailVerificationDto.email,
+    );
+  }
+
+  // Verify OTP and update email address
+  @Post('me/email-verification/verify')
+  @UseGuards(CsrfGuard)
+  async verifyEmailOtp(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() verifyEmailOtpDto: VerifyEmailOtpDto,
+  ) {
+    return this.usersService.verifyEmailOtp(user.id, verifyEmailOtpDto.otp);
   }
 }

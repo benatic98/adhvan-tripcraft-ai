@@ -20,7 +20,19 @@ import { User } from './user.model';
   timestamps: true,
   underscored: true,
 })
-export class EmailVerification extends Model<EmailVerification> {
+export class EmailVerification extends Model<
+  EmailVerification,
+  {
+    userId: string;
+    pendingEmail: string;
+    otpHash: string;
+    expiresAt: Date;
+    attempts: number;
+    maxAttempts: number;
+    resendAvailableAt: Date;
+    verifiedAt?: Date | null;
+  }
+> {
   @PrimaryKey
   @Default(DataType.UUIDV4)
   @Column(DataType.UUID)

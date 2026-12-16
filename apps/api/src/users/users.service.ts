@@ -2,10 +2,11 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 
 import { InjectModel } from '@nestjs/sequelize';
-import { fn, col, where, Op } from 'sequelize';
+import { fn, col, where, Op, Transaction } from 'sequelize';
 import * as bcrypt from 'bcryptjs';
 
 import { User, UserRole } from './models/user.model';
@@ -14,7 +15,7 @@ import { AgenciesService } from '../agencies/agencies.service';
 import { EmailVerification } from './models/email-verification.model';
 
 import { ConfigService } from '@nestjs/config';
-import { randomInt, createHmac } from 'crypto';
+import { randomInt, createHmac, timingSafeEqual } from 'crypto';
 
 import { EmailService } from '../email/email.service';
 
@@ -50,6 +51,331 @@ export class UsersService {
 
   private generateEmailOtp(): string {
     return randomInt(100000, 1000000).toString();
+  }
+
+  private readonly EMAIL_OTP_EXPIRY_MINUTES = 10;
+  private readonly EMAIL_OTP_RESEND_SECONDS = 60;
+  private readonly EMAIL_OTP_MAX_ATTEMPTS = 5;
+
+  async requestEmailVerification(userId: string, email: string) {
+    const sequelize = this.userModel.sequelize;
+
+    if (!sequelize) {
+      throw new Error('Database connection is unavailable.');
+    }
+
+    const pendingEmail = email.trim().toLowerCase();
+
+    // Serialize OTP requests for this user.
+    const result = await sequelize.transaction(
+      async (transaction: Transaction) => {
+        const user = await this.userModel.findByPk(userId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+
+        if (!user) {
+          throw new NotFoundException('User not found.');
+        }
+
+        const currentEmail = user.email.trim().toLowerCase();
+
+        if (pendingEmail === currentEmail) {
+          throw new ConflictException(
+            'This is already your registered email address.',
+          );
+        }
+
+        // Check existing accounts case-insensitively.
+        const existingUser = await this.userModel.findOne({
+          where: where(fn('LOWER', fn('TRIM', col('email'))), pendingEmail),
+          transaction,
+        });
+
+        if (existingUser) {
+          throw new ConflictException(
+            'This email address is already registered.',
+          );
+        }
+
+        const now = new Date();
+
+        const existingVerification = await this.emailVerificationModel.findOne({
+          where: {
+            userId,
+            verifiedAt: null,
+          },
+          order: [['createdAt', 'DESC']],
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+
+        if (
+          existingVerification &&
+          existingVerification.resendAvailableAt > now
+        ) {
+          const remainingSeconds = Math.ceil(
+            (existingVerification.resendAvailableAt.getTime() - now.getTime()) /
+              1000,
+          );
+
+          throw new ConflictException(
+            `Please wait ${remainingSeconds} seconds before requesting another OTP.`,
+          );
+        }
+
+        const otp = this.generateEmailOtp();
+
+        const expiresAt = new Date(
+          now.getTime() + this.EMAIL_OTP_EXPIRY_MINUTES * 60 * 1000,
+        );
+
+        const resendAvailableAt = new Date(
+          now.getTime() + this.EMAIL_OTP_RESEND_SECONDS * 1000,
+        );
+
+        const otpHash = this.hashEmailOtp(userId, otp);
+
+        let verification: EmailVerification;
+
+        if (existingVerification) {
+          verification = await existingVerification.update(
+            {
+              pendingEmail,
+              otpHash,
+              expiresAt,
+              attempts: 0,
+              maxAttempts: this.EMAIL_OTP_MAX_ATTEMPTS,
+              resendAvailableAt,
+              verifiedAt: null,
+            },
+            { transaction },
+          );
+        } else {
+          verification = await this.emailVerificationModel.create(
+            {
+              userId,
+              pendingEmail,
+              otpHash,
+              expiresAt,
+              attempts: 0,
+              maxAttempts: this.EMAIL_OTP_MAX_ATTEMPTS,
+              resendAvailableAt,
+              verifiedAt: null,
+            },
+            { transaction },
+          );
+        }
+
+        return {
+          verificationId: verification.id,
+          otp,
+        };
+      },
+    );
+
+    // Send email after the database transaction commits.
+    try {
+      await this.emailService.sendEmail({
+        to: pendingEmail,
+        subject: 'Verify your email address - TripCraft AI',
+        html: `
+        <div style="font-family:Arial,sans-serif;max-width:500px;margin:auto;padding:24px;">
+          <h2 style="color:#106046;">Email Verification</h2>
+          <p>Your TripCraft AI email verification code is:</p>
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:20px;background:#f4f7f5;text-align:center;">
+            ${result.otp}
+          </div>
+          <p>This code expires in 10 minutes.</p>
+          <p>If you did not request this code, please ignore this email.</p>
+        </div>
+      `,
+      });
+    } catch {
+      // Remove only the OTP created by this request.
+      try {
+        await this.emailVerificationModel.destroy({
+          where: {
+            id: result.verificationId,
+            userId,
+          },
+        });
+      } catch {
+        // Preserve the email delivery error response.
+      }
+
+      throw new ServiceUnavailableException(
+        'Unable to send the verification email. Please try again later.',
+      );
+    }
+
+    return {
+      message: 'Verification OTP sent successfully.',
+      expiresIn: this.EMAIL_OTP_EXPIRY_MINUTES * 60,
+      resendAvailableIn: this.EMAIL_OTP_RESEND_SECONDS,
+    };
+  }
+
+  async verifyEmailOtp(userId: string, otp: string) {
+    const sequelize = this.userModel.sequelize;
+
+    if (!sequelize) {
+      throw new Error('Database connection is unavailable.');
+    }
+
+    // Step 1: Validate OTP and persist failed attempts.
+    const verificationResult = await sequelize.transaction(
+      async (transaction: Transaction) => {
+        const user = await this.userModel.findByPk(userId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+
+        if (!user) {
+          throw new NotFoundException('User not found.');
+        }
+        const verification = await this.emailVerificationModel.findOne({
+          where: {
+            userId,
+            verifiedAt: null,
+          },
+          order: [['createdAt', 'DESC']],
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+
+        if (!verification) {
+          throw new NotFoundException(
+            'No pending email verification was found.',
+          );
+        }
+
+        const now = new Date();
+
+        if (verification.expiresAt <= now) {
+          await verification.destroy({ transaction });
+          return { valid: false as const, reason: 'expired' };
+        }
+
+        if (verification.attempts >= verification.maxAttempts) {
+          await verification.destroy({ transaction });
+          return { valid: false as const, reason: 'attempts' };
+        }
+
+        const submittedHash = this.hashEmailOtp(userId, otp);
+
+        const storedHash = verification.otpHash;
+
+        const submittedBuffer = Buffer.from(submittedHash, 'hex');
+        const storedBuffer = Buffer.from(storedHash, 'hex');
+
+        const isValid =
+          /^[a-f0-9]{64}$/i.test(storedHash) &&
+          submittedBuffer.length === storedBuffer.length &&
+          timingSafeEqual(submittedBuffer, storedBuffer);
+
+        if (!isValid) {
+          const nextAttempts = verification.attempts + 1;
+
+          if (nextAttempts >= verification.maxAttempts) {
+            await verification.destroy({ transaction });
+
+            return {
+              valid: false as const,
+              reason: 'attempts',
+            };
+          }
+
+          await verification.update(
+            { attempts: nextAttempts },
+            { transaction },
+          );
+
+          return {
+            valid: false as const,
+            reason: 'invalid',
+          };
+        }
+
+        return {
+          valid: true as const,
+          verificationId: verification.id,
+          pendingEmail: verification.pendingEmail,
+        };
+      },
+    );
+
+    // Step 2: Handle failed verification after transaction commits.
+    if (!verificationResult.valid) {
+      if (verificationResult.reason === 'expired') {
+        throw new ConflictException(
+          'OTP has expired. Please request a new OTP.',
+        );
+      }
+
+      if (verificationResult.reason === 'attempts') {
+        throw new ConflictException(
+          'Maximum OTP attempts exceeded. Please request a new OTP.',
+        );
+      }
+
+      throw new ConflictException('Invalid OTP.');
+    }
+
+    // Step 3: Atomically update email and consume the OTP.
+    return sequelize.transaction(async (transaction: Transaction) => {
+      const user = await this.userModel.findByPk(userId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!user) {
+        throw new NotFoundException('User not found.');
+      }
+      const verification = await this.emailVerificationModel.findOne({
+        where: {
+          id: verificationResult.verificationId,
+          userId,
+          verifiedAt: null,
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!verification || verification.expiresAt <= new Date()) {
+        throw new ConflictException(
+          'OTP is no longer valid. Please request a new OTP.',
+        );
+      }
+
+      const existingUser = await this.userModel.findOne({
+        where: {
+          email: verification.pendingEmail,
+        },
+        transaction,
+      });
+
+      if (existingUser && existingUser.id !== userId) {
+        throw new ConflictException(
+          'This email address is already registered.',
+        );
+      }
+
+      await user.update(
+        {
+          email: verification.pendingEmail,
+          tokenVersion: user.tokenVersion + 1,
+        },
+        { transaction },
+      );
+
+      await verification.destroy({ transaction });
+
+      return {
+        message: 'Email address updated and verified successfully.',
+        user: this.toSafeUser(user),
+      };
+    });
   }
 
   // Create a user with a securely hashed password
