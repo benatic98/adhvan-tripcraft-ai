@@ -19,6 +19,7 @@ import {
     PersonOutlined,
     BusinessOutlined,
     Logout,
+    PeopleAltOutlined
 } from '@mui/icons-material';
 
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
@@ -48,11 +49,21 @@ export default function DashboardLayout() {
             label: 'Profile Settings',
             path: '/profile',
             icon: <PersonOutlined />,
-        }, {
+        },
+        {
             label: 'Agency Settings',
             path: '/agency',
             icon: <BusinessOutlined />,
         },
+        ...(user?.role === 'ADMIN'
+            ? [
+                {
+                    label: 'Agents',
+                    path: '/agents',
+                    icon: <PeopleAltOutlined />,
+                },
+            ]
+            : []),
     ];
 
     return (

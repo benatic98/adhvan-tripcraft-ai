@@ -14,6 +14,7 @@ import ProtectedRoute from '../features/auth/components/ProtectedRoute';
 import DashboardPage from '../features/dashboard/DashboardPage';
 import DashboardLayout from '../layouts/DashboardLayout';
 import AgencySettingsPage from '../features/agency/pages/AgencySettingsPage';
+import AgentsPage from '../features/agents/pages/AgentsPage';
 
 function GuestRoute() {
     const { isAuthenticated, isLoading } = useAuth();
@@ -52,6 +53,9 @@ export default function AppRouter() {
                     <Route index element={<DashboardPage />} />
                     <Route path="profile" element={<ProfilePage />} />
                     <Route path="agency" element={<AgencySettingsPage />} />
+                    <Route element={<ProtectedRoute allowedRoles={['ADMIN']} />} >
+                        <Route path="agents" element={<AgentsPage />} />
+                    </Route>
                 </Route>
             </Route>
 

@@ -48,6 +48,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
         const restoreSession = async () => {
             try {
+                await authService.initializeCsrf();
+
                 const currentUser = await authService.getCurrentUser();
 
                 if (active) {
